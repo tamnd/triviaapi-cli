@@ -2,74 +2,62 @@ package triviaapi
 
 import (
 	"context"
-	"net/url"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes triviaapi as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes The Trivia API as a kit Domain: a driver that a
+// multi-domain host (ant) enables with a single blank import,
 //
 //	import _ "github.com/tamnd/triviaapi-cli/triviaapi"
 //
 // exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// triviaapi:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone triviaapi binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// "github.com/lib/pq"`. The init below registers it; the host then
+// dereferences triviaapi:// URIs by routing to the operations Register
+// installs. The same Domain also builds the standalone triviaapi binary
+// (see cli.NewApp), so the binary and a host share one source of truth.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the triviaapi driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "triviaapi",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "triviaapi",
-			Short:  "A command line for triviaapi.",
-			Long: `A command line for triviaapi.
-
-triviaapi reads public triviaapi data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+			Short:  "Fetch trivia questions and categories from The Trivia API",
+			Long: `triviaapi reads public trivia data from the-trivia-api.com over HTTPS,
+shapes it into clean records, and prints output that pipes into the rest
+of your tools. No API key needed.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/triviaapi-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `triviaapi page` and
-	// `ant get triviaapi://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name: "questions", Group: "read", List: true,
+		Summary: "Fetch trivia questions",
+	}, getQuestions)
 
-	// List op: members of a page, the home of `triviaapi links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// triviaapi://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name: "categories", Group: "read", List: true,
+		Summary: "List all trivia categories",
+	}, getCategories)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,40 +76,42 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Client *Client `kit:"inject"`
+type questionsIn struct {
+	Limit      int    `kit:"flag,inherit" help:"number of questions to fetch (1-50)"`
+	Categories string `kit:"flag" help:"comma-separated category slugs"`
+	Difficulty string `kit:"flag" help:"difficulty: easy, medium, or hard"`
+	Client     *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type categoriesIn struct {
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func getQuestions(ctx context.Context, in questionsIn, emit func(*Question) error) error {
+	cats := joinCategories(in.Categories)
+	diff := strings.TrimSpace(in.Difficulty)
+	qs, err := in.Client.GetQuestions(ctx, in.Limit, cats, diff)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	for _, q := range qs {
+		if err := emit(q); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func getCategories(ctx context.Context, in categoriesIn, emit func(*CategoryInfo) error) error {
+	cats, err := in.Client.GetCategories(ctx)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, c := range cats {
+		if err := emit(c); err != nil {
 			return err
 		}
 	}
@@ -130,44 +120,19 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full triviaapi.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify is not meaningful for a pure-API service with no page-like URIs.
+// Return an error so `ant resolve` gracefully reports unsupported input.
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized triviaapi reference: %q", input)
-	}
-	return "page", id, nil
+	return "", "", errs.Usage("triviaapi URIs are not addressable by reference: %q", input)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+// Locate is the inverse of Classify; not applicable for this domain.
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("triviaapi has no resource type %q", uriType)
-	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return "", errs.Usage("triviaapi has no resource type %q", uriType)
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
 func mapErr(err error) error {
 	return err
 }
